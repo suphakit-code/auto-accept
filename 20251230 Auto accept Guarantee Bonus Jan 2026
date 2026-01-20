@@ -1,0 +1,261 @@
+
+SET @from_date = '2026-01-19 00:00:00';
+SET @to_date   = '2026-01-19 23:59:59';
+SET @auto_accept  = 2981;
+SET @auto_accept2 = 2322;
+
+
+DROP TEMPORARY table summary;
+
+
+-- แก้ Query ตามการันตีใหม่พรุ่งนี้
+CREATE TEMPORARY TABLE summary 
+WITH job AS (
+	SELECT j.job_id, 
+		j.stootar_id AS skootar_id,
+		j.date_src,
+		j.accept_time,
+		MAX(IFNULL(if(DATE(if(j.start_time = 'now', j.accept_time, j.date_src)) = DATE(jd.actual_time_complete), 
+				jd.actual_time_complete, NULL),
+			if(DATE(if(j.start_time = 'now', j.accept_time, j.date_src)) = DATE(jd.actual_time_arrive), 
+				jd.actual_time_arrive, NULL))) AS actual_completed_time,
+		m.pay_skootar
+	FROM tbl_job j LEFT JOIN tbl_job_detail_v2 jd ON jd.job_id = j.job_id
+		LEFT JOIN tbl_mission m ON m.mission_id = j.mission_id
+	WHERE j.date_src BETWEEN @from_date AND @to_date
+		AND j.job_status >= 9 
+		AND j.stootar_id IN (
+			SELECT DISTINCT da.skootar_id
+			FROM tbl_driver_auto_accept da LEFT JOIN tbl_auto_accept a ON da.ac_id = a.id
+			WHERE da.start_datetime BETWEEN @from_date AND @to_date)
+	GROUP BY j.job_id),
+	
+waiting_job_list AS (
+	SELECT daa.job_id
+	FROM tbl_driver_auto_accept_log daa 
+		LEFT JOIN tbl_driver_auto_accept da ON da.id = daa.auto_accept_id
+		LEFT JOIN tbl_auto_accept a ON a.id = da.ac_id
+	WHERE da.start_datetime BETWEEN @from_date AND @to_date
+		AND a.pizza_distribute_radius = 0
+		AND daa.event_type = 'WAITING_JOB'	
+	GROUP BY daa.job_id
+),
+
+ignore_job_list AS (
+	SELECT daa.job_id
+	FROM tbl_driver_auto_accept_log daa 
+		LEFT JOIN tbl_driver_auto_accept da ON da.id = daa.auto_accept_id
+		LEFT JOIN tbl_auto_accept a ON a.id = da.ac_id
+	WHERE da.start_datetime BETWEEN @from_date AND @to_date
+		AND a.pizza_distribute_radius = 0
+		AND daa.event_type = 'IGNORE'	
+	GROUP BY daa.job_id
+),
+
+auto_accept_detail AS (
+	SELECT
+		da.id,
+		da.skootar_id,
+		a.check_in_name,
+		da.`status`,
+		IFNULL(a.check_in_name,a.location_name) AS location_name,
+		CONCAT_WS(' >> ', daa.event_type, 
+			LEAD(daa.event_type) OVER (PARTITION BY daa.auto_accept_id ORDER BY daa.id ASC)) AS event_step,
+		TIMESTAMPDIFF(SECOND, daa.created_datetime, 
+			IFNULL(IFNULL(LEAD(daa.created_datetime) OVER (PARTITION BY daa.auto_accept_id ORDER BY daa.id ASC), 
+				j.actual_completed_time), da.end_datetime)
+			) AS duration_sec,
+		if(daa.event_type = 'IGNORE',i.job_id,j.job_id) AS job_id,
+		daa.event_type,
+		j.pay_skootar,
+		WEEK(a.start_datetime) AS auto_accept_week
+	FROM tbl_driver_auto_accept_log daa 
+		LEFT JOIN tbl_driver_auto_accept da ON da.id = daa.auto_accept_id
+		LEFT JOIN job j ON j.job_id = daa.job_id AND j.skootar_id = daa.skootar_id
+			AND daa.event_type = 'ACCEPT_JOB'
+		LEFT JOIN tbl_auto_accept a ON a.id = da.ac_id
+		LEFT JOIN waiting_job_list w ON w.job_id = daa.job_id AND daa.event_type = 'COMPLETE_JOB'
+		LEFT JOIN ignore_job_list i ON i.job_id = daa.job_id 
+			AND daa.event_type = 'IGNORE'
+	WHERE da.start_datetime BETWEEN @from_date AND @to_date
+		AND a.pizza_distribute_radius = 0
+		AND w.job_id IS NULL
+		-- AND ifnull(a.check_in_name,a.location_name) NOT LIKE '%งานในเมืองอยู่ในโซนนี้เช็คอินได้เลย'
+	ORDER BY da.id DESC, daa.id DESC
+)
+,
+
+event_group AS (
+	SELECT a.id, a.skootar_id,
+		a.location_name,
+		a.check_in_name,
+		case when event_step IN ('ACCEPT_JOB', 'ACCEPT_JOB >> ACCEPT_JOB', 'ACCEPT_JOB >> CANCEL_JOB', 'ACCEPT_JOB >> COMPLETE_JOB', 'ACCEPT_JOB >> WAITING_JOB', 'WAITING_JOB >> ACCEPT_JOB', 'CANCEL_JOB >> COMPLETE_JOB', 'CANCEL_JOB >> WAITING_JOB', 'CANCEL_JOB >> ACCEPT_JOB', 'START_FINDING >> CANCEL_JOB', 'ACCEPT_JOB >> ADMIN_CANCEL_RESERVATION', 'START_FINDING >> ADMIN_CANCEL_RESERVATION') then 'WORKING_TIME'
+			when event_step IN ('ACCEPT_JOB >> IGNORE', 'CANCEL_JOB >> CANCEL_RESERVATION', 'CANCEL_JOB >> START_FINDING', 'COMPLETE_JOB', 'COMPLETE_JOB >> CANCEL_RESERVATION', 'COMPLETE_JOB >> START_FINDING', 'IGNORE', 'IGNORE >> START_FINDING', 'WAITING_JOB', 'WAITING_JOB >> CANCEL_RESERVATION', 'WAITING_JOB >> START_FINDING', 'WAITING_JOB >> COMPLETE_JOB', 'COMPLETE_JOB >> ADMIN_CANCEL_RESERVATION', 'CANCEL_JOB') then 'IDLE_TIME'
+			when event_step IN ('CANCEL_RESERVATION', 'ADMIN_CANCEL_RESERVATION','IGNORE >> ADMIN_CANCEL_RESERVATION') then 'CHECK_OUT'
+			when event_step IN ('IGNORE >> ACCEPT_JOB', 'START_FINDING', 'START_FINDING >> ACCEPT_JOB', 'START_FINDING >> CANCEL_RESERVATION', 'START_FINDING >> IGNORE', 'START_FINDING >> START_FINDING', 'ACCEPT_JOB >> START_FINDING') then 'FINDING_JOB_TIME'
+			when event_step IN ('RESERVED', 'RESERVED >> CANCEL_RESERVATION', 'RESERVED >> START_FINDING', 'START_FINDING >> WAITING_JOB', 'RESERVED >> ADMIN_CANCEL_RESERVATION', 'COMPLETE_JOB >> COMPLETE_JOB', 'CANCEL_RESERVATION >> CANCEL_RESERVATION', 'IGNORE >> CANCEL_RESERVATION', 'COMPLETE_JOB >> ACCEPT_JOB', 'START_FINDING >> COMPLETE_JOB') then 'X' 
+			ELSE 'OTHER_MUST_CHECK' END AS event_group,
+		SUM(a.duration_sec) AS duration,
+		SUM(IFNULL(a.pay_skootar, 0)) AS pay_driver,	
+		COUNT(DISTINCT if(a.event_type <>'IGNORE', a.job_id,NULL)) AS total_order,
+		COUNT(DISTINCT if(a.event_type ='IGNORE', a.job_id,NULL)) AS ignore_order
+	FROM auto_accept_detail a
+	GROUP BY id, event_group
+),
+data_by_ac_id AS (
+	SELECT GROUP_CONCAT(DISTINCT if(da.actual_start_datetime IS NULL, NULL, e.id)) AS ac_id, 
+		e.skootar_id,
+		da.location_name,
+		e.check_in_name,
+		WEEK(da.start_datetime) AS auto_accept_week,
+		DATE(da.start_datetime) AS auto_accept_date,
+		TIME(da.start_datetime) AS start_time,
+		TIME(da.end_datetime) AS end_time,
+		SUM(e.pay_driver) AS pay_driver,
+		SUM(IFNULL(e.total_order, 0)) AS total_order,
+		SUM(IFNULL(e.ignore_order, 0)) AS ignore_order,
+		TIMESTAMPDIFF(SECOND, da.start_datetime, da.actual_start_datetime)/60 AS checkin_duration,
+		TIMESTAMPDIFF(SECOND, da.actual_end_datetime, da.end_datetime)/60 AS checkout_duration,
+		SUM(if(event_group = 'IDLE_TIME', e.duration, 0))/60 AS idle_time,
+		SUM(if(event_group = 'FINDING_JOB_TIME', e.duration, 0))/60 AS finding_time,
+		SUM(if(event_group = 'WORKING_TIME', e.duration, 0))/60 AS working_time,
+		SUM(if(event_group = 'OTHER_MUST_CHECK', e.duration, 0))/60 AS must_check_time
+	FROM event_group e LEFT JOIN tbl_driver_auto_accept da ON da.id = e.id
+	WHERE da.actual_start_datetime IS NOT NULL 	
+	GROUP BY e.skootar_id, auto_accept_date
+)
+
+SELECT d.*,
+	if( d.location_name = '+++โซนขุมทรัพย์' AND d.total_order >= 4 , 30, 0 ) AS bonus_30thb,
+	if( d.checkin_duration <= 10 AND d.checkout_duration = 0 AND d.idle_time <= 60 AND d.total_order BETWEEN 4 AND 6 AND  d.location_name <> '+++โซนขุมทรัพย์' AND d.ignore_order =0,
+		if( 600 - d.pay_driver < 0, 0, 600 - d.pay_driver), 0) AS guarantee_700thb,
+	if( d.checkin_duration <= 10 AND d.checkout_duration = 0 AND d.idle_time <= 60 AND d.total_order >= 7  AND  d.location_name <> '+++โซนขุมทรัพย์'AND d.ignore_order =0 ,
+		if( 800 - d.pay_driver < 0, 0, 800 - d.pay_driver), 0) AS guarantee_900thb,
+		
+	if(NOT( d.checkin_duration <= 10 AND d.checkout_duration = 0 AND d.idle_time <= 60 AND d.ignore_order =0 ) AND d.location_name <>'+++โซนขุมทรัพย์' AND d.pay_driver < 600 AND d.total_order >=4,
+		30, 0) AS guarantee_bonus30thb,
+	
+	if( d.location_name = '+++โซนขุมทรัพย์' AND d.total_order >= 4 , 30, 0 ) + 
+		
+	if( d.checkin_duration <= 10 AND d.checkout_duration = 0 AND d.idle_time <= 60 AND d.total_order BETWEEN 4 AND 6 AND  d.location_name <> '+++โซนขุมทรัพย์' AND d.ignore_order =0,
+	if( 600 - d.pay_driver < 0, 0, 600 - d.pay_driver), 0) + 
+	
+	if( d.checkin_duration <= 10 AND d.checkout_duration = 0 AND d.idle_time <= 60 AND d.total_order >= 7  AND  d.location_name <> '+++โซนขุมทรัพย์'AND d.ignore_order =0 ,
+	if( 800 - d.pay_driver < 0, 0, 800 - d.pay_driver), 0) +
+	
+	if(NOT( d.checkin_duration <= 10 AND d.checkout_duration = 0 AND d.idle_time <= 60 AND d.ignore_order =0 ) AND d.location_name <>'+++โซนขุมทรัพย์' AND d.pay_driver < 600 AND d.total_order >=4,
+		30, 0)  AS total_bonus
+	
+	
+FROM data_by_ac_id d 
+WHERE ac_id IS NOT NULL
+	AND skootar_id NOT LIKE '%FT%' 
+--  	AND skootar_id <> 'SK7428'
+GROUP BY ac_id ;
+
+
+SELECT *
+FROM summary;
+
+-- insert drivers
+SELECT skootar_id, 
+	CONCAT('insert into tbl_driver_promotion_detail (promo_id,skootar_id,start_datetime,end_datetime,promo_status) values(\'',if(guarantee_bonus30thb = 30 OR location_name = '+++โซนขุมทรัพย์',@auto_accept2,@auto_accept),'\',\'',skootar_id,'\',\'',DATE(auto_accept_date),' 00:00:00','\',\'',DATE(auto_accept_date),' 23:59:59','\',1);') AS insert_new_driver
+FROM summary;
+
+
+-- add guarantee & bonus
+SELECT 
+	'Bonus' AS trans_type,
+	CONCAT_WS('',
+		CONCAT(d.id,' รับงานอัตโนมัติ(วันที่ ',s.auto_accept_date,' ที่ '),
+		CONCAT(s.check_in_name,') ได้รับโบนัสทั้งหมด '),
+		CONCAT(s.total_bonus	,' บาท คนขับ '),
+		CONCAT(s.skootar_id,' รับไปทั้งหมด '),
+		CONCAT(s.total_order,' งาน ได้เงินทั้งหมด ', s.pay_driver + s.total_bonus, ' บาท')
+																	) as DESCRIPTION,
+	s.skootar_id, 
+   '' as mission_id,
+  s.total_bonus	 AS adjust_deposit,
+   0, 
+   0, 
+   0, 
+   'Top' as added_by,
+   CONCAT_WS('',
+		CONCAT('update tbl_driver_promotion_detail set total_count_job = ',IFNULL(s.total_order,0),', '), 
+		CONCAT('total_user = ',1), 
+		CONCAT(', result_count_job = ',IFNULL(s.total_order,0)), 
+		CONCAT(', total_pay_skootar = ',IFNULL(s.pay_driver,0)), 
+		CONCAT(', result_bonus = ', s.total_bonus	 ), 
+		CONCAT(' where skootar_id = \'', s.skootar_id, '\' and promo_id = ', if(s.guarantee_bonus30thb = 30 OR s.location_name = '+++โซนขุมทรัพย์'  ,@auto_accept2,@auto_accept),' and start_datetime = \'',DATE(s.auto_accept_date),' 00:00:00', '\';')) AS sql_update_new_driver
+FROM tbl_driver_promotion_detail d LEFT JOIN summary s ON d.skootar_id = s.skootar_id
+WHERE d.promo_id IN(@auto_accept,@auto_accept2)
+	AND d.start_datetime BETWEEN @from_date AND @to_date;
+
+
+-- recheck add new drivers into promotion log
+SELECT *
+-- 	d.promo_id,
+-- 	d.skootar_id,
+--    d.start_datetime
+FROM tbl_driver_promotion_detail d
+LEFT JOIN tbl_skootar_evidence e ON d.skootar_id = e.skootar_id
+LEFT JOIN tbl_driver_registration_offline r ON e.offline_id =r.id
+
+WHERE promo_id IN (@auto_accept, @auto_accept2)
+    -- AND month(r.start_datetime) = 7
+ORDER BY d.start_datetime DESC, d.skootar_id ;
+
+
+-- recheck add bonus
+SELECT
+    created_datetime,
+    trans_type,
+    remark,
+    skootar_id,
+    adjust_deposit,
+    created_by
+FROM tbl_driver_transaction s
+WHERE DATE(s.created_datetime) = CURRENT_DATE()
+AND s.created_by ='Top'
+ORDER BY s.created_datetime DESC
+LIMIT 3;
+
+
+
+-- noti bonus	
+SELECT su.skootar_id,
+	s.onesignal_id,
+	'สรุปผลการรับงานจากโหมดรับงานอัตโนมัติ' AS heading_th,
+	'สรุปผลการรับงานจากโหมดรับงานอัตโนมัติ' AS heading_en,
+
+	CONCAT_WS('<br/>',CONCAT('พี่ ',s.first_name,' ได้เข้าร่วม โหมดรับงานอัตโนมัติ'),
+		CONCAT('<br/>วันที่ ',su.auto_accept_date ,' เวลา ',su.start_time,' - ',su.end_time),
+		CONCAT('โซนที่รับงาน ',su.check_in_name),
+		CONCAT('ระยะเวลาพัก: ',ROUND(su.idle_time,2),' นาที'),
+		CONCAT('<br/> จำนวนงานทั้งหมด ',su.total_order,' งาน'),
+		CONCAT('จำนวนเงินที่ได้ ',su.pay_driver,' บาท' ),
+		CONCAT('<br/จำนวนงานที่ขอยกเลิก (เปลี่ยนคนขับ) ',su.ignore_order,' งาน'),
+		CONCAT(if(su.guarantee_700thb >0 OR su.guarantee_900thb >0 ,CONCAT('<br/>คุณได้ส่วนต่างจากรับการการันตีรายได้ ',su.total_bonus,' บาท'),
+		CONCAT('<br/>ดังนั้น จะได้รับโบนัสเพิ่ม ',su.total_bonus,' บาท')))) AS content_th,
+			 
+	CONCAT_WS('<br/>',CONCAT('พี่ ',s.first_name,' ได้เข้าร่วม โหมดรับงานอัตโนมัติ'),
+		CONCAT('<br/>วันที่ ',su.auto_accept_date ,' เวลา ',su.start_time,' - ',su.end_time),
+		CONCAT('โซนที่รับงาน ',su.check_in_name),
+		CONCAT('ระยะเวลาพัก: ',ROUND(su.idle_time,2),' นาที'),
+		CONCAT('<br/> จำนวนงานทั้งหมด ',su.total_order,' งาน'),
+		CONCAT('จำนวนเงินที่ได้ ',su.pay_driver,' บาท' ),
+		CONCAT('<br/จำนวนงานที่ขอยกเลิก (เปลี่ยนคนขับ) ',su.ignore_order,' งาน'),
+		CONCAT(if(su.guarantee_700thb >0 OR su.guarantee_900thb >0 ,CONCAT('<br/>คุณได้ส่วนต่างจากรับการการันตีรายได้ ',su.total_bonus,' บาท'),
+		CONCAT('<br/>ดังนั้น จะได้รับโบนัสเพิ่ม ',su.total_bonus,' บาท')))) AS content_en,
+		'' AS thumbnail_th,
+   	'' AS thumbnail_en,
+		''AS url,
+		'TRUE' AS display_in_news, 
+    	date_format(current_date, '%Y-%m-%d 23:59:59') AS display_end, 
+   	'FALSE' AS public_news,
+   	'news' AS news_type
+	
+FROM summary su LEFT JOIN tbl_skootar s ON su.skootar_id = s.skootar_id
+WHERE total_bonus > 0
+-- 	AND su.skootar_id <> 'SD1888'
+ORDER BY su.auto_accept_date ASC;
